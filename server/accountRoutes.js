@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('./auth-middleware');
-const { verifyPassword } = require('./auth-utils');
+const { verifyPassword, revokeAllUserRefreshTokens } = require('./auth-utils');
 const { createClient } = require('@supabase/supabase-js');
 
 // Helper to get Supabase Client 2 (for user_settings and auxiliary data if configured)
@@ -74,6 +74,14 @@ router.put('/email', authMiddleware, async (req, res) => {
       .single();
 
     if (updateError) throw updateError;
+
+    await revokeAllUserRefreshTokens(supabase, req.userId);
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/api/auth'
+    });
 
     res.json({
       success: true,

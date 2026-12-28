@@ -6,19 +6,70 @@ const {
   hashPassword,
   verifyPassword,
   generateAccessToken,
-  generateRefreshToken,
   verifyRefreshToken,
+  hashToken,
+  timingSafeEqualHex,
+  getClientIp,
+  consumeRateLimit,
+  resetRateLimit,
+  issueRefreshSession,
+  revokeAllUserRefreshTokens,
 } = require('./auth-utils');
 const authMiddleware = require('./auth-middleware');
 const { sendTelegramMessage } = require('./telegramBot');
+
+const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const MAX_RESET_WRONG_TRIES = 5;
+
+function extractRefreshTokenFromReq(req) {
+  let refreshToken = null;
+  if (req.headers.cookie) {
+    const cookies = req.headers.cookie.split(';').reduce((acc, cookie) => {
+      const idx = cookie.indexOf('=');
+      if (idx > -1) {
+        acc[cookie.slice(0, idx).trim()] = cookie.slice(idx + 1).trim();
+      }
+      return acc;
+    }, {});
+    refreshToken = cookies.refreshToken || null;
+  }
+  if (!refreshToken && req.body && req.body.refreshToken) {
+    refreshToken = req.body.refreshToken;
+  }
+  return refreshToken;
+}
+
+async function enforceRateLimits(supabase, res, checks) {
+  for (const check of checks) {
+    const result = await consumeRateLimit(supabase, check);
+    if (!result.allowed) {
+      if (result.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      }
+      res.status(429).json({
+        error: 'Too many attempts. Please try again later.',
+        retryAfterSeconds: result.retryAfterSeconds,
+      });
+      return false;
+    }
+  }
+  return true;
+}
 
 // POST /api/auth/register - Create new user with auto-generated code
 router.post('/register', async (req, res) => {
   const { email, username, password } = req.body;
   const supabase = req.app.locals.supabase;
 
-  if (!email || !username || !password) {
+  if (!email || typeof email !== 'string' || !username || !password) {
     return res.status(400).json({ error: 'Email, username, and password required' });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(normalizedEmail)) {
+    return res.status(400).json({ error: 'Invalid email address format' });
   }
 
   if (password.length < 8) {
@@ -26,10 +77,17 @@ router.post('/register', async (req, res) => {
   }
 
   try {
+    const ip = getClientIp(req);
+    const allowed = await enforceRateLimits(supabase, res, [
+      { key: `register:ip:${ip}`, maxAttempts: 15, windowMs: FIFTEEN_MIN_MS },
+      { key: `register:acct:${normalizedEmail}`, maxAttempts: 5, windowMs: FIFTEEN_MIN_MS },
+    ]);
+    if (!allowed) return;
+
     const { data: existingUser, error: checkError } = await supabase
       .from('users')
       .select('id')
-      .eq('email', email)
+      .ilike('email', normalizedEmail)
       .maybeSingle();
 
     if (checkError) throw checkError;
@@ -43,7 +101,7 @@ router.post('/register', async (req, res) => {
 
     const { data: newUser, error: insertError } = await supabase
       .from('users')
-      .insert([{ code, email, username, password_hash: passwordHash, plan: 'free' }])
+      .insert([{ code, email: normalizedEmail, username, password_hash: passwordHash, plan: 'free' }])
       .select('id, plan')
       .single();
 
@@ -51,7 +109,7 @@ router.post('/register', async (req, res) => {
 
     const userId = newUser.id;
     const accessToken = generateAccessToken(userId, code);
-    const refreshToken = generateRefreshToken(userId, code);
+    const refreshToken = await issueRefreshSession(supabase, userId, code);
 
     // Set refresh token in HttpOnly cookie
     res.cookie('refreshToken', refreshToken, {
@@ -66,7 +124,7 @@ router.post('/register', async (req, res) => {
       success: true,
       id: userId,
       code,
-      email,
+      email: normalizedEmail,
       username,
       plan: newUser.plan || 'free',
       accessToken,
@@ -87,11 +145,20 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ error: 'Code and password required' });
   }
 
+  const cleanCode = String(code).trim();
+
   try {
+    const ip = getClientIp(req);
+    const allowed = await enforceRateLimits(supabase, res, [
+      { key: `login:ip:${ip}`, maxAttempts: 15, windowMs: FIFTEEN_MIN_MS },
+      { key: `login:acct:${cleanCode}`, maxAttempts: 10, windowMs: FIFTEEN_MIN_MS },
+    ]);
+    if (!allowed) return;
+
     const { data: user, error: findError } = await supabase
       .from('users')
       .select('id, code, password_hash, email, username, plan')
-      .eq('code', code)
+      .eq('code', cleanCode)
       .maybeSingle();
 
     if (findError) throw findError;
@@ -105,8 +172,10 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid code or password' });
     }
 
+    await resetRateLimit(supabase, `login:acct:${cleanCode}`);
+
     const accessToken = generateAccessToken(user.id, user.code);
-    const refreshToken = generateRefreshToken(user.id, user.code);
+    const refreshToken = await issueRefreshSession(supabase, user.id, user.code);
 
     // Set refresh token in HttpOnly cookie
     res.cookie('refreshToken', refreshToken, {
@@ -133,24 +202,9 @@ router.post('/login', async (req, res) => {
   }
 });
 
-// POST /api/auth/refresh - Refresh access token using refresh token from cookie or body
+// POST /api/auth/refresh - Rotate refresh token and issue new access token
 router.post('/refresh', async (req, res) => {
-  // Helper to extract cookie value
-  let refreshToken = null;
-  if (req.headers.cookie) {
-    const cookies = req.headers.cookie.split(';').reduce((acc, cookie) => {
-      const parts = cookie.split('=');
-      acc[parts[0].trim()] = (parts[1] || '').trim();
-      return acc;
-    }, {});
-    refreshToken = cookies.refreshToken;
-  }
-
-  // Fallback to body for cross-site requests where third-party cookies are blocked
-  if (!refreshToken) {
-    refreshToken = req.body.refreshToken;
-  }
-
+  const refreshToken = extractRefreshTokenFromReq(req);
   const supabase = req.app.locals.supabase;
 
   if (!refreshToken) {
@@ -163,6 +217,30 @@ router.post('/refresh', async (req, res) => {
   }
 
   try {
+    const tokenHash = hashToken(refreshToken);
+    const { data: tokenRow, error: tokenErr } = await supabase
+      .from('refresh_tokens')
+      .select('id, user_id, expires_at, revoked_at')
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+
+    if (tokenErr) throw tokenErr;
+
+    if (!tokenRow) {
+      return res.status(401).json({ error: 'Invalid or revoked refresh token' });
+    }
+
+    if (tokenRow.revoked_at) {
+      // Reuse of a rotated/revoked token detected — revoke all active sessions for this user
+      await revokeAllUserRefreshTokens(supabase, tokenRow.user_id);
+      res.clearCookie('refreshToken', { httpOnly: true, secure: true, sameSite: 'none', path: '/api/auth' });
+      return res.status(401).json({ error: 'Refresh token has been revoked' });
+    }
+
+    if (new Date() > new Date(tokenRow.expires_at)) {
+      return res.status(401).json({ error: 'Refresh token expired' });
+    }
+
     const { data: user, error: findError } = await supabase
       .from('users')
       .select('id, code, plan')
@@ -176,7 +254,27 @@ router.post('/refresh', async (req, res) => {
     }
 
     const newAccessToken = generateAccessToken(user.id, user.code);
-    const newRefreshToken = generateRefreshToken(user.id, user.code);
+    const newRefreshToken = await issueRefreshSession(supabase, user.id, user.code);
+    const newHash = hashToken(newRefreshToken);
+
+    const { data: revokedRow, error: revokeErr } = await supabase
+      .from('refresh_tokens')
+      .update({
+        revoked_at: new Date().toISOString(),
+        replaced_by_hash: newHash,
+      })
+      .eq('id', tokenRow.id)
+      .is('revoked_at', null)
+      .select('id')
+      .maybeSingle();
+
+    if (revokeErr) throw revokeErr;
+
+    if (!revokedRow) {
+      await revokeAllUserRefreshTokens(supabase, user.id);
+      res.clearCookie('refreshToken', { httpOnly: true, secure: true, sameSite: 'none', path: '/api/auth' });
+      return res.status(401).json({ error: 'Refresh token already used' });
+    }
 
     res.cookie('refreshToken', newRefreshToken, {
       httpOnly: true,
@@ -198,8 +296,27 @@ router.post('/refresh', async (req, res) => {
   }
 });
 
-// POST /api/auth/logout - Invalidate session by clearing httpOnly cookie
-router.post('/logout', authMiddleware, (req, res) => {
+// POST /api/auth/logout - Revoke refresh token(s) and clear httpOnly cookie
+router.post('/logout', authMiddleware, async (req, res) => {
+  const supabase = req.app.locals.supabase;
+  const refreshToken = extractRefreshTokenFromReq(req);
+
+  try {
+    if (refreshToken) {
+      await supabase
+        .from('refresh_tokens')
+        .update({ revoked_at: new Date().toISOString() })
+        .eq('token_hash', hashToken(refreshToken))
+        .eq('user_id', req.userId)
+        .is('revoked_at', null);
+    } else {
+      await revokeAllUserRefreshTokens(supabase, req.userId);
+    }
+  } catch (err) {
+    console.error('Logout token revocation error:', err);
+    return res.status(500).json({ error: 'Failed to revoke session' });
+  }
+
   res.clearCookie('refreshToken', {
     httpOnly: true,
     secure: true,
@@ -375,15 +492,24 @@ router.post('/forgot-password', async (req, res) => {
   const { email } = req.body;
   const supabase = req.app.locals.supabase;
 
-  if (!email || typeof email !== 'string') {
+  if (!email || typeof email !== 'string' || !email.trim()) {
     return res.status(400).json({ error: 'Email is required' });
   }
 
+  const normalizedEmail = email.trim().toLowerCase();
+
   try {
+    const ip = getClientIp(req);
+    const allowed = await enforceRateLimits(supabase, res, [
+      { key: `forgot:ip:${ip}`, maxAttempts: 5, windowMs: ONE_HOUR_MS },
+      { key: `forgot:acct:${normalizedEmail}`, maxAttempts: 5, windowMs: ONE_HOUR_MS },
+    ]);
+    if (!allowed) return;
+
     const { data: user, error: findError } = await supabase
       .from('users')
       .select('id, email, telegram_chat_id')
-      .eq('email', email.trim().toLowerCase())
+      .eq('email', normalizedEmail)
       .maybeSingle();
 
     if (findError) throw findError;
@@ -396,14 +522,16 @@ router.post('/forgot-password', async (req, res) => {
       });
     }
 
-    const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const resetCode = crypto.randomInt(100000, 1000000).toString();
+    const resetTokenHash = hashToken(resetCode);
     const resetTokenExpiry = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
     const { error: updateError } = await supabase
       .from('users')
       .update({
-        reset_token: resetCode,
+        reset_token: resetTokenHash,
         reset_token_expiry: resetTokenExpiry.toISOString(),
+        reset_attempts: 0,
       })
       .eq('id', user.id);
 
@@ -450,27 +578,54 @@ router.post('/reset-password', async (req, res) => {
     return res.status(400).json({ error: 'Password must be at least 8 characters' });
   }
 
+  const normalizedEmail = email.trim().toLowerCase();
+  const cleanCode = String(code).trim();
+
   try {
-    const normalizedEmail = email.trim().toLowerCase();
-    const cleanCode = String(code).trim();
+    const ip = getClientIp(req);
+    const allowed = await enforceRateLimits(supabase, res, [
+      { key: `reset:ip:${ip}`, maxAttempts: 10, windowMs: ONE_HOUR_MS },
+      { key: `reset:acct:${normalizedEmail}`, maxAttempts: 10, windowMs: ONE_HOUR_MS },
+    ]);
+    if (!allowed) return;
 
     const { data: user, error: findError } = await supabase
       .from('users')
-      .select('id, reset_token_expiry')
+      .select('id, reset_token, reset_token_expiry, reset_attempts')
       .eq('email', normalizedEmail)
-      .eq('reset_token', cleanCode)
       .maybeSingle();
 
     if (findError) throw findError;
 
-    if (!user) {
+    if (!user || !user.reset_token || !user.reset_token_expiry) {
       return res.status(400).json({ error: 'Invalid verification code or email' });
     }
 
     const now = new Date();
     const expiry = new Date(user.reset_token_expiry);
     if (now > expiry) {
+      await supabase
+        .from('users')
+        .update({ reset_token: null, reset_token_expiry: null, reset_attempts: 0 })
+        .eq('id', user.id);
       return res.status(400).json({ error: 'Verification code has expired. Please request a new code.' });
+    }
+
+    const providedHash = hashToken(cleanCode);
+    if (!timingSafeEqualHex(providedHash, user.reset_token)) {
+      const nextAttempts = (user.reset_attempts || 0) + 1;
+      if (nextAttempts >= MAX_RESET_WRONG_TRIES) {
+        await supabase
+          .from('users')
+          .update({ reset_token: null, reset_token_expiry: null, reset_attempts: 0 })
+          .eq('id', user.id);
+        return res.status(400).json({ error: 'Too many wrong attempts. Verification code has been cancelled. Please request a new code.' });
+      }
+      await supabase
+        .from('users')
+        .update({ reset_attempts: nextAttempts })
+        .eq('id', user.id);
+      return res.status(400).json({ error: 'Invalid verification code or email' });
     }
 
     const passwordHash = await hashPassword(password);
@@ -480,10 +635,19 @@ router.post('/reset-password', async (req, res) => {
         password_hash: passwordHash,
         reset_token: null,
         reset_token_expiry: null,
+        reset_attempts: 0,
       })
       .eq('id', user.id);
 
     if (updateError) throw updateError;
+
+    await revokeAllUserRefreshTokens(supabase, user.id);
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/api/auth'
+    });
 
     res.json({ success: true, message: 'Password has been reset successfully' });
   } catch (err) {
