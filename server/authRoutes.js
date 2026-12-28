@@ -23,7 +23,9 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 const MAX_RESET_WRONG_TRIES = 5;
 
 function extractRefreshTokenFromReq(req) {
-  let refreshToken = null;
+  if (req.body && req.body.refreshToken) {
+    return req.body.refreshToken;
+  }
   if (req.headers.cookie) {
     const cookies = req.headers.cookie.split(';').reduce((acc, cookie) => {
       const idx = cookie.indexOf('=');
@@ -32,12 +34,9 @@ function extractRefreshTokenFromReq(req) {
       }
       return acc;
     }, {});
-    refreshToken = cookies.refreshToken || null;
+    return cookies.refreshToken || null;
   }
-  if (!refreshToken && req.body && req.body.refreshToken) {
-    refreshToken = req.body.refreshToken;
-  }
-  return refreshToken;
+  return null;
 }
 
 async function enforceRateLimits(supabase, res, checks) {
