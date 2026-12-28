@@ -6,7 +6,9 @@ const {
   hashPassword,
   verifyPassword,
   generateAccessToken,
+  verifyAccessToken,
   verifyRefreshToken,
+  extractToken,
   hashToken,
   timingSafeEqualHex,
   getClientIp,
@@ -295,10 +297,12 @@ router.post('/refresh', async (req, res) => {
   }
 });
 
-// POST /api/auth/logout - Revoke refresh token(s) and clear httpOnly cookie
-router.post('/logout', authMiddleware, async (req, res) => {
+// POST /api/auth/logout - Revoke refresh token(s) even if access token has expired, and clear cookie
+router.post('/logout', async (req, res) => {
   const supabase = req.app.locals.supabase;
   const refreshToken = extractRefreshTokenFromReq(req);
+  const accessToken = extractToken(req.headers.authorization);
+  const decodedAccess = accessToken ? verifyAccessToken(accessToken) : null;
 
   try {
     if (refreshToken) {
@@ -306,10 +310,9 @@ router.post('/logout', authMiddleware, async (req, res) => {
         .from('refresh_tokens')
         .update({ revoked_at: new Date().toISOString() })
         .eq('token_hash', hashToken(refreshToken))
-        .eq('user_id', req.userId)
         .is('revoked_at', null);
-    } else {
-      await revokeAllUserRefreshTokens(supabase, req.userId);
+    } else if (decodedAccess && decodedAccess.userId) {
+      await revokeAllUserRefreshTokens(supabase, decodedAccess.userId);
     }
   } catch (err) {
     console.error('Logout token revocation error:', err);
