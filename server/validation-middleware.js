@@ -10,8 +10,14 @@ function sanitizeString(str) {
 function isValidSymbol(symbol) {
     if (!symbol || typeof symbol !== 'string') return false;
     const clean = symbol.trim();
-    // 1 to 20 alphanumeric characters or dot/ampersand/hyphen/space (e.g. MANU.& PRO., NABIL)
-    return /^[A-Za-z0-9.&_\-\s]{1,20}$/.test(clean);
+    // 1 to 20 alphanumeric characters or slash/dot/ampersand/hyphen/space (e.g. NICAD85/86, MANU.& PRO., NABIL)
+    return /^[A-Za-z0-9.&_\-\/\s]{1,20}$/.test(clean);
+}
+
+function isFiniteNumberValue(val) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return false;
+    const num = Number(val);
+    return Number.isFinite(num);
 }
 
 function isPositiveNumber(val) {
@@ -54,28 +60,58 @@ function validateTransactionInput(req, res, next) {
         return res.status(400).json({ error: 'Transaction data payload required' });
     }
 
+    const validTypes = ['BUY', 'SELL', 'SPLIT'];
+    const nonNegativeOptionalFields = [
+        'total_amount',
+        'broker_commission',
+        'sebon_fee',
+        'dp_charge',
+        'wacc',
+        'capital_gain_tax',
+        'stop_loss'
+    ];
+
     for (let i = 0; i < items.length; i++) {
         const tx = items[i];
+        if (!tx || typeof tx !== 'object') {
+            return res.status(400).json({ error: `Item ${i + 1}: Invalid transaction object` });
+        }
 
         if (!tx.symbol || !isValidSymbol(tx.symbol)) {
             return res.status(400).json({ error: `Item ${i + 1}: Valid stock symbol is required` });
         }
 
-        const validTypes = ['BUY', 'SELL', 'BONUS', 'RIGHT'];
-        if (tx.transaction_type && !validTypes.includes(String(tx.transaction_type).toUpperCase())) {
-            return res.status(400).json({ error: `Item ${i + 1}: Invalid transaction type. Must be BUY, SELL, BONUS, or RIGHT` });
+        const normType = tx.type !== undefined && tx.type !== null ? String(tx.type).trim().toUpperCase() : '';
+        if (!validTypes.includes(normType)) {
+            return res.status(400).json({ error: `Item ${i + 1}: Invalid type. Must be BUY, SELL, or SPLIT` });
         }
 
-        if (tx.units !== undefined && (isNaN(Number(tx.units)) || Number(tx.units) <= 0)) {
-            return res.status(400).json({ error: `Item ${i + 1}: Units must be a positive number` });
+        if (!isFiniteNumberValue(tx.quantity) || Number(tx.quantity) <= 0) {
+            return res.status(400).json({ error: `Item ${i + 1}: quantity must be a finite number greater than 0` });
         }
 
-        if (tx.price !== undefined && (isNaN(Number(tx.price)) || Number(tx.price) < 0)) {
-            return res.status(400).json({ error: `Item ${i + 1}: Price must be a non-negative number` });
+        if (!isFiniteNumberValue(tx.price) || Number(tx.price) < 0) {
+            return res.status(400).json({ error: `Item ${i + 1}: price must be a finite non-negative number` });
         }
 
-        // Sanitize symbol
+        for (const field of nonNegativeOptionalFields) {
+            const val = tx[field];
+            if (val !== undefined && val !== null && val !== '') {
+                if (!isFiniteNumberValue(val) || Number(val) < 0) {
+                    return res.status(400).json({ error: `Item ${i + 1}: ${field} must be a finite non-negative number` });
+                }
+            }
+        }
+
+        if (tx.profit_loss !== undefined && tx.profit_loss !== null && tx.profit_loss !== '') {
+            if (!isFiniteNumberValue(tx.profit_loss)) {
+                return res.status(400).json({ error: `Item ${i + 1}: profit_loss must be a finite number` });
+            }
+        }
+
+        // Normalize symbol & type
         tx.symbol = sanitizeString(tx.symbol).toUpperCase();
+        tx.type = normType;
     }
 
     next();

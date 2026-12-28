@@ -541,19 +541,14 @@ router.post('/forgot-password', async (req, res) => {
     if (isTelegramLinked) {
       const messageText = `🔑 *NEPSTRAT Password Reset*\n\nYour 6-digit verification code is: *${resetCode}*\n\nThis code will expire in 15 minutes. Do not share this code with anyone.`;
       await sendTelegramMessage(user.telegram_chat_id, messageText);
-      return res.json({
-        success: true,
-        channel: 'telegram',
-        message: 'Verification code sent to your linked Telegram account.',
-      });
     } else {
       await sendResetCodeEmail(user.email, resetCode);
-      return res.json({
-        success: true,
-        channel: 'email',
-        message: 'Verification code sent to your email address.',
-      });
     }
+
+    return res.json({
+      success: true,
+      message: 'If the email exists, a password reset code has been sent.',
+    });
   } catch (err) {
     console.error('Forgot password error:', err);
     res.status(500).json({ error: 'Failed to process password reset request' });

@@ -28,7 +28,7 @@ function startCronJobs(supabase) {
     { timezone: 'UTC' }
   );
 
-  console.log('[Cron] Daily market summary job scheduled → 6:00 PM NPT (Mon–Fri)');
+  console.log('[Cron] Daily market summary job scheduled → 3:15 PM NPT (Mon–Fri)');
 }
 
 module.exports = { startCronJobs };

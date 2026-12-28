@@ -51,8 +51,15 @@ app.use(cors({
     credentials: true
 }));
 
-// --- Request Body Payload Limit ---
-app.use(express.json({ limit: '100kb' }));
+// --- Request Body Payload Limit (larger limit for /api/transactions only) ---
+const defaultJsonParser = express.json({ limit: '100kb' });
+app.use('/api/transactions', express.json({ limit: '5mb' }));
+app.use((req, res, next) => {
+    if (req.path === '/api/transactions' || req.path.startsWith('/api/transactions/')) {
+        return next();
+    }
+    return defaultJsonParser(req, res, next);
+});
 
 // --- Rate Limiting ---
 const authLimiter = rateLimit({
@@ -208,11 +215,52 @@ app.get('/api/transactions', authMiddleware, async (req, res) => {
     }
 });
 
+const ALLOWED_TRANSACTION_FIELDS = [
+    'symbol', 'type', 'quantity', 'price', 'source',
+    'stop_loss', 'broker_commission', 'sebon_fee', 'dp_charge',
+    'total_amount', 'wacc', 'profit_loss', 'capital_gain_tax',
+    'transaction_date', 'vault_id', 'notes'
+];
+
+function pickTransactionFields(tx) {
+    const row = {};
+    for (const key of ALLOWED_TRANSACTION_FIELDS) {
+        if (tx[key] !== undefined) {
+            row[key] = tx[key];
+        }
+    }
+    return row;
+}
+
+async function verifyOwnedVaultIds(supabase, userId, vaultIds) {
+    const idsToCheck = Array.from(new Set(
+        (vaultIds || [])
+            .map(v => (v === undefined || v === null ? '' : String(v).trim()))
+            .filter(v => v !== '' && v !== 'default')
+    ));
+    if (idsToCheck.length === 0) return true;
+
+    const { data, error } = await supabase
+        .from('vaults')
+        .select('id')
+        .eq('user_id', userId)
+        .in('id', idsToCheck);
+    if (error) throw error;
+
+    const owned = new Set((data || []).map(v => String(v.id)));
+    return idsToCheck.every(id => owned.has(id));
+}
+
 app.post('/api/transactions', authMiddleware, validateTransactionInput, async (req, res) => {
     try {
         const payload = req.body;
         const txList = Array.isArray(payload) ? payload : [payload];
-        const rowsToInsert = txList.map(tx => ({ ...tx, user_id: req.userId }));
+        const ownsAllVaults = await verifyOwnedVaultIds(req.app.locals.supabase, req.userId, txList.map(tx => tx.vault_id));
+        if (!ownsAllVaults) {
+            return res.status(403).json({ success: false, error: 'Invalid or unauthorized vault_id' });
+        }
+
+        const rowsToInsert = txList.map(tx => ({ ...pickTransactionFields(tx), user_id: req.userId }));
 
         const { data, error } = await req.app.locals.supabase
             .from('transactions')
@@ -243,21 +291,15 @@ app.delete('/api/transactions/:id', authMiddleware, async (req, res) => {
     }
 });
 
-app.put('/api/transactions/:id', authMiddleware, async (req, res) => {
+app.put('/api/transactions/:id', authMiddleware, validateTransactionInput, async (req, res) => {
     const { id } = req.params;
-    const {
-        symbol, type, quantity, price, source,
-        stop_loss, broker_commission, sebon_fee, dp_charge,
-        total_amount, wacc, transaction_date, vault_id, notes
-    } = req.body;
     try {
-        const updatePayload = {
-            symbol, type, quantity, price, source,
-            stop_loss, broker_commission, sebon_fee, dp_charge,
-            total_amount, wacc, transaction_date
-        };
-        if (vault_id !== undefined) updatePayload.vault_id = vault_id;
-        if (notes !== undefined) updatePayload.notes = notes;
+        const ownsVault = await verifyOwnedVaultIds(req.app.locals.supabase, req.userId, [req.body.vault_id]);
+        if (!ownsVault) {
+            return res.status(403).json({ success: false, error: 'Invalid or unauthorized vault_id' });
+        }
+
+        const updatePayload = pickTransactionFields(req.body);
 
         const { data, error } = await req.app.locals.supabase
             .from('transactions')
@@ -569,20 +611,23 @@ app.delete('/api/vaults/:id', authMiddleware, async (req, res) => {
         if (vault.is_default) return res.status(400).json({ error: 'Cannot delete the default vault' });
 
         // Reassign any transactions in this vault to the user's default vault
-        const { data: defaultVault } = await req.app.locals.supabase
+        const { data: defaultVault, error: defaultErr } = await req.app.locals.supabase
             .from('vaults')
             .select('id')
             .eq('user_id', req.userId)
             .eq('is_default', true)
             .maybeSingle();
-
-        if (defaultVault) {
-            await req.app.locals.supabase
-                .from('transactions')
-                .update({ vault_id: defaultVault.id })
-                .eq('vault_id', id)
-                .eq('user_id', req.userId);
+        if (defaultErr) throw defaultErr;
+        if (!defaultVault) {
+            return res.status(400).json({ error: 'No default vault available to reassign transactions' });
         }
+
+        const { error: reassignErr } = await req.app.locals.supabase
+            .from('transactions')
+            .update({ vault_id: defaultVault.id })
+            .eq('vault_id', id)
+            .eq('user_id', req.userId);
+        if (reassignErr) throw reassignErr;
 
         const { error: deleteErr } = await req.app.locals.supabase
             .from('vaults')

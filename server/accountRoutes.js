@@ -104,6 +104,7 @@ router.get('/export', authMiddleware, async (req, res) => {
     // Fetch all user data in parallel
     const [
       userRes,
+      vaultsRes,
       watchlistRes,
       transactionsRes,
       tradePlansRes,
@@ -111,6 +112,7 @@ router.get('/export', authMiddleware, async (req, res) => {
       settingsRes
     ] = await Promise.all([
       supabase.from('users').select('id, code, username, email, created_at').eq('id', req.userId).maybeSingle(),
+      supabase.from('vaults').select('*').eq('user_id', req.userId).order('created_at', { ascending: true }),
       supabase.from('watchlist').select('*').eq('user_id', req.userId),
       supabase.from('transactions').select('*').eq('user_id', req.userId).order('transaction_date', { ascending: false }),
       supabase.from('trade_plans').select('*').eq('user_id', req.userId),
@@ -122,6 +124,7 @@ router.get('/export', authMiddleware, async (req, res) => {
       exported_at: new Date().toISOString(),
       user: userRes.data || {},
       settings: settingsRes.data?.preferences || {},
+      vaults: vaultsRes.data || [],
       watchlist: watchlistRes.data || [],
       transactions: transactionsRes.data || [],
       trade_plans: tradePlansRes.data || [],
@@ -129,32 +132,66 @@ router.get('/export', authMiddleware, async (req, res) => {
     };
 
     if (format === 'csv') {
+      const sanitizeCsvCell = (raw) => {
+        let val = raw ?? '';
+        if (typeof val === 'object') val = JSON.stringify(val);
+        val = String(val);
+        const isPlainNumber = /^[+-]?\d+(?:\.\d+)?$/.test(val.trim());
+        if (!isPlainNumber && /^[=+\-@]/.test(val)) {
+          val = `'${val}`;
+        }
+        if (val.includes(',') || val.includes('"') || val.includes('\n') || val.includes('\r')) {
+          val = `"${val.replace(/"/g, '""')}"`;
+        }
+        return val;
+      };
+
+      const mergeColumns = (baseCols, rows) => {
+        const seen = new Set(baseCols);
+        const cols = [...baseCols];
+        for (const r of rows || []) {
+          for (const k of Object.keys(r || {})) {
+            if (!seen.has(k)) {
+              seen.add(k);
+              cols.push(k);
+            }
+          }
+        }
+        return cols;
+      };
+
       const helperToCSV = (data, columns) => {
         if (!data || data.length === 0) return 'No records found\n';
-        const header = columns.join(',');
+        const header = columns.map(sanitizeCsvCell).join(',');
         const rows = data.map(row =>
-          columns.map(col => {
-            let val = row[col] ?? '';
-            if (typeof val === 'object') val = JSON.stringify(val);
-            val = String(val);
-            if (val.includes(',') || val.includes('"') || val.includes('\n')) {
-              val = `"${val.replace(/"/g, '""')}"`;
-            }
-            return val;
-          }).join(',')
+          columns.map(col => sanitizeCsvCell(row[col])).join(',')
         );
         return [header, ...rows].join('\n') + '\n';
       };
+
+      const vaultCols = mergeColumns(
+        ['id', 'name', 'boid', 'broker', 'description', 'color', 'is_default', 'created_at', 'updated_at'],
+        exportData.vaults
+      );
+      const txCols = mergeColumns(
+        [
+          'id', 'vault_id', 'symbol', 'type', 'quantity', 'price', 'transaction_date',
+          'broker_commission', 'sebon_fee', 'dp_charge', 'total_amount', 'wacc',
+          'profit_loss', 'capital_gain_tax', 'stop_loss', 'source', 'notes',
+          'created_at', 'updated_at'
+        ],
+        exportData.transactions
+      );
 
       let csv = `\uFEFFNEPSTRAT USER DATA EXPORT\n`;
       csv += `Exported At: ${exportData.exported_at}\n`;
       csv += `User: ${exportData.user.username || ''} (${exportData.user.code || ''}) | Email: ${exportData.user.email || ''}\n\n`;
 
-      csv += `=== TRANSACTIONS ===\n`;
-      csv += helperToCSV(exportData.transactions, [
-        'symbol', 'type', 'quantity', 'price', 'transaction_date',
-        'broker_commission', 'sebon_fee', 'dp_charge', 'stop_loss', 'source'
-      ]);
+      csv += `=== VAULTS ===\n`;
+      csv += helperToCSV(exportData.vaults, vaultCols);
+
+      csv += `\n=== TRANSACTIONS ===\n`;
+      csv += helperToCSV(exportData.transactions, txCols);
 
       csv += `\n=== WATCHLIST ===\n`;
       csv += helperToCSV(exportData.watchlist, ['symbol', 'target_buy', 'target_sell', 'notes', 'created_at']);
@@ -186,18 +223,47 @@ router.delete('/', authMiddleware, async (req, res) => {
   const supabase = req.app.locals.supabase;
   const supabase2 = getSupabaseClient2() || supabase;
   const userId = req.userId;
+  const password = req.body?.currentPassword ?? req.body?.password;
+
+  if (!password || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Password is required to delete your account.' });
+  }
 
   try {
-    // 1. Delete associated data across all DB tables
-    await Promise.allSettled([
-      supabase.from('watchlist').delete().eq('user_id', userId),
-      supabase.from('transactions').delete().eq('user_id', userId),
-      supabase.from('trade_plans').delete().eq('user_id', userId),
-      supabase.from('notifications').delete().eq('user_id', userId),
-      supabase2.from('user_settings').delete().eq('user_id', String(userId))
-    ]);
+    // 1. Fetch user and verify password
+    const { data: user, error: userError } = await supabase
+      .from('users')
+      .select('id, password_hash')
+      .eq('id', userId)
+      .maybeSingle();
 
-    // 2. Delete user account record
+    if (userError) throw userError;
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const isMatch = await verifyPassword(password, user.password_hash);
+    if (!isMatch) {
+      return res.status(401).json({ error: 'Incorrect password.' });
+    }
+
+    // 2. Delete associated data across all DB tables (including vaults & refresh_tokens) and check every result
+    const deleteSteps = [
+      { table: 'watchlist', res: await supabase.from('watchlist').delete().eq('user_id', userId) },
+      { table: 'transactions', res: await supabase.from('transactions').delete().eq('user_id', userId) },
+      { table: 'trade_plans', res: await supabase.from('trade_plans').delete().eq('user_id', userId) },
+      { table: 'notifications', res: await supabase.from('notifications').delete().eq('user_id', userId) },
+      { table: 'vaults', res: await supabase.from('vaults').delete().eq('user_id', userId) },
+      { table: 'refresh_tokens', res: await supabase.from('refresh_tokens').delete().eq('user_id', userId) },
+      { table: 'user_settings', res: await supabase2.from('user_settings').delete().eq('user_id', String(userId)) }
+    ];
+
+    const failedSteps = deleteSteps.filter(s => s.res && s.res.error);
+    if (failedSteps.length > 0) {
+      throw new Error(`Failed to delete ${failedSteps.map(s => s.table).join(', ')}: ${failedSteps[0].res.error.message}`);
+    }
+
+    // 3. Delete user account record
     const { error: deleteUserError } = await supabase
       .from('users')
       .delete()
@@ -205,7 +271,7 @@ router.delete('/', authMiddleware, async (req, res) => {
 
     if (deleteUserError) throw deleteUserError;
 
-    // 3. Clear auth cookies
+    // 4. Clear auth cookies
     res.clearCookie('refreshToken', {
       httpOnly: true,
       secure: true,
