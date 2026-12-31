@@ -3,6 +3,23 @@ const router = express.Router();
 const { createClient } = require('@supabase/supabase-js');
 const authMiddleware = require('./auth-middleware');
 
+const BLOCKED_PREFERENCE_KEYS = [
+  'notif-market',
+  'notif-circuit',
+  'input-email-cur-password',
+  'input-new-email',
+  'setting:input-email-cur-password',
+  'setting:input-new-email'
+];
+
+function stripBlockedPreferences(prefs) {
+  if (!prefs || typeof prefs !== 'object') return prefs;
+  BLOCKED_PREFERENCE_KEYS.forEach((key) => {
+    delete prefs[key];
+  });
+  return prefs;
+}
+
 let supabase2Instance = null;
 
 function getSupabaseClient(req) {
@@ -39,11 +56,7 @@ router.get('/', authMiddleware, async (req, res) => {
 
     if (error) throw error;
 
-    const prefs = userSettings ? userSettings.preferences : null;
-    if (prefs) {
-      delete prefs['notif-market'];
-      delete prefs['notif-circuit'];
-    }
+    const prefs = userSettings ? stripBlockedPreferences(userSettings.preferences) : null;
 
     res.json({
       success: true,
@@ -67,9 +80,8 @@ router.put('/', authMiddleware, async (req, res) => {
     return res.status(400).json({ error: 'Invalid settings payload. Expected "preferences" object.' });
   }
 
-  // Remove obsolete notification toggles
-  delete preferences['notif-market'];
-  delete preferences['notif-circuit'];
+  // Remove obsolete and sensitive/modal keys
+  stripBlockedPreferences(preferences);
 
   try {
     const payload = {
@@ -89,7 +101,7 @@ router.put('/', authMiddleware, async (req, res) => {
     res.json({
       success: true,
       message: 'User settings saved successfully to database',
-      settings: data.preferences
+      settings: stripBlockedPreferences(data.preferences)
     });
   } catch (err) {
     console.error('Save user settings error:', err.message);
