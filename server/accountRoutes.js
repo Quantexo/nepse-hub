@@ -244,10 +244,10 @@ router.delete('/', authMiddleware, async (req, res) => {
 
     const isMatch = await verifyPassword(password, user.password_hash);
     if (!isMatch) {
-      return res.status(401).json({ error: 'Incorrect password.' });
+      return res.status(403).json({ error: 'Incorrect password.' });
     }
 
-    // 2. Delete associated data across all DB tables (including vaults & refresh_tokens) and check every result
+    // 2. Delete associated data across all DB tables (including vaults, refresh_tokens, suggestions) and check every result
     const deleteSteps = [
       { table: 'watchlist', res: await supabase.from('watchlist').delete().eq('user_id', userId) },
       { table: 'transactions', res: await supabase.from('transactions').delete().eq('user_id', userId) },
@@ -255,6 +255,7 @@ router.delete('/', authMiddleware, async (req, res) => {
       { table: 'notifications', res: await supabase.from('notifications').delete().eq('user_id', userId) },
       { table: 'vaults', res: await supabase.from('vaults').delete().eq('user_id', userId) },
       { table: 'refresh_tokens', res: await supabase.from('refresh_tokens').delete().eq('user_id', userId) },
+      { table: 'suggestions', res: await supabase.from('suggestions').delete().eq('user_id', userId) },
       { table: 'user_settings', res: await supabase2.from('user_settings').delete().eq('user_id', String(userId)) }
     ];
 
