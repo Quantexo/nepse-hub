@@ -76,7 +76,7 @@ router.put('/', authMiddleware, async (req, res) => {
   }
 
   const { preferences } = req.body;
-  if (!preferences || typeof preferences !== 'object') {
+  if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
     return res.status(400).json({ error: 'Invalid settings payload. Expected "preferences" object.' });
   }
 
@@ -84,24 +84,17 @@ router.put('/', authMiddleware, async (req, res) => {
   stripBlockedPreferences(preferences);
 
   try {
-    const payload = {
-      user_id: String(req.userId),
-      preferences: preferences,
-      updated_at: new Date().toISOString()
-    };
-
-    const { data, error } = await supabase
-      .from('user_settings')
-      .upsert(payload, { onConflict: 'user_id' })
-      .select()
-      .single();
+    const { data, error } = await supabase.rpc('merge_user_settings', {
+      p_user_id: String(req.userId),
+      p_preferences: preferences
+    });
 
     if (error) throw error;
 
     res.json({
       success: true,
       message: 'User settings saved successfully to database',
-      settings: stripBlockedPreferences(data.preferences)
+      settings: stripBlockedPreferences(data)
     });
   } catch (err) {
     console.error('Save user settings error:', err.message);
