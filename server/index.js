@@ -232,21 +232,6 @@ function pickTransactionFields(tx) {
     return row;
 }
 
-async function verifyOwnedVaultIds(supabase, userId, vaultIds) {
-    const idsToCheck = Array.from(new Set(
-        (vaultIds || [])
-            .map(v => (v === undefined || v === null ? '' : String(v).trim()))
-            .filter(v => v !== '' && v !== 'default')
-    ));
-    if (idsToCheck.length === 0) return true;
-
-    const { data, error } = await supabase
-        .from('vaults')
-        .select('id')
-        .eq('user_id', userId)
-        .in('id', idsToCheck);
-    if (error) throw error;
-
 async function resolveOwnedVaultIds(supabase, userId, txList) {
     const { data: userVaults, error } = await supabase
         .from('vaults')
