@@ -1,7 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('./auth-middleware');
-const { verifyPassword, revokeAllUserRefreshTokens } = require('./auth-utils');
+const {
+  verifyPassword,
+  hashPassword,
+  generateAccessToken,
+  issueRefreshSession,
+  revokeAllUserRefreshTokens,
+  consumeRateLimit,
+  resetRateLimit,
+  getClientIp,
+} = require('./auth-utils');
 const { createClient } = require('@supabase/supabase-js');
 
 // Helper to get Supabase Client 2 (for user_settings and auxiliary data if configured)
@@ -91,6 +100,95 @@ router.put('/email', authMiddleware, async (req, res) => {
   } catch (err) {
     console.error('Change email error:', err.message);
     res.status(500).json({ error: 'Failed to update email address.' });
+  }
+});
+
+// ─── PUT /api/account/password: Change Password ───
+router.put('/password', authMiddleware, async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+  const supabase = req.app.locals.supabase;
+
+  if (!currentPassword || typeof currentPassword !== 'string' || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Current password and new password are required.' });
+  }
+
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+
+  if (newPassword === currentPassword) {
+    return res.status(400).json({ error: 'New password must be different from your current password.' });
+  }
+
+  try {
+    const ip = getClientIp(req);
+    const windowMs = 15 * 60 * 1000;
+    const checks = [
+      { key: `change-pw:ip:${ip}`, maxAttempts: 15, windowMs },
+      { key: `change-pw:user:${req.userId}`, maxAttempts: 5, windowMs },
+    ];
+
+    for (const check of checks) {
+      const rl = await consumeRateLimit(supabase, check);
+      if (!rl.allowed) {
+        if (rl.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        }
+        return res.status(429).json({
+          error: 'Too many password change attempts. Please try again later.',
+          retryAfterSeconds: rl.retryAfterSeconds,
+        });
+      }
+    }
+
+    const { data: user, error: userError } = await supabase
+      .from('users')
+      .select('id, code, password_hash')
+      .eq('id', req.userId)
+      .maybeSingle();
+
+    if (userError) throw userError;
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const isMatch = await verifyPassword(currentPassword, user.password_hash);
+    if (!isMatch) {
+      return res.status(403).json({ error: 'Incorrect current password.' });
+    }
+
+    await resetRateLimit(supabase, `change-pw:user:${req.userId}`);
+
+    const newHash = await hashPassword(newPassword);
+    const { error: updateError } = await supabase
+      .from('users')
+      .update({ password_hash: newHash, updated_at: new Date().toISOString() })
+      .eq('id', req.userId);
+
+    if (updateError) throw updateError;
+
+    // Revoke all existing refresh sessions (logs out other devices), then issue a fresh session for this device
+    await revokeAllUserRefreshTokens(supabase, req.userId);
+    const newAccessToken = generateAccessToken(user.id, user.code);
+    const newRefreshToken = await issueRefreshSession(supabase, user.id, user.code);
+
+    res.cookie('refreshToken', newRefreshToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+      path: '/api/auth'
+    });
+
+    res.json({
+      success: true,
+      message: 'Password updated successfully.',
+      accessToken: newAccessToken,
+      refreshToken: newRefreshToken,
+    });
+  } catch (err) {
+    console.error('Change password error:', err.message);
+    res.status(500).json({ error: 'Failed to update password.' });
   }
 });
 
