@@ -247,20 +247,50 @@ async function verifyOwnedVaultIds(supabase, userId, vaultIds) {
         .in('id', idsToCheck);
     if (error) throw error;
 
-    const owned = new Set((data || []).map(v => String(v.id)));
-    return idsToCheck.every(id => owned.has(id));
+async function resolveOwnedVaultIds(supabase, userId, txList) {
+    const { data: userVaults, error } = await supabase
+        .from('vaults')
+        .select('id, is_default')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: true });
+    if (error) throw error;
+
+    const vaults = userVaults || [];
+    const owned = new Set(vaults.map(v => String(v.id)));
+    const defaultVault = vaults.find(v => v.is_default) || vaults[0] || null;
+
+    const resolvedIds = [];
+    for (const tx of txList) {
+        const raw = tx?.vault_id === undefined || tx?.vault_id === null ? '' : String(tx.vault_id).trim();
+        if (raw === '' || raw === 'default') {
+            if (!defaultVault) {
+                return { ok: false, status: 400, error: 'No default vault found for this user.' };
+            }
+            resolvedIds.push(defaultVault.id);
+        } else if (!owned.has(raw)) {
+            return { ok: false, status: 403, error: 'Invalid or unauthorized vault_id' };
+        } else {
+            const num = Number(raw);
+            resolvedIds.push(Number.isSafeInteger(num) ? num : raw);
+        }
+    }
+    return { ok: true, resolvedIds };
 }
 
 app.post('/api/transactions', authMiddleware, validateTransactionInput, async (req, res) => {
     try {
         const payload = req.body;
         const txList = Array.isArray(payload) ? payload : [payload];
-        const ownsAllVaults = await verifyOwnedVaultIds(req.app.locals.supabase, req.userId, txList.map(tx => tx.vault_id));
-        if (!ownsAllVaults) {
-            return res.status(403).json({ success: false, error: 'Invalid or unauthorized vault_id' });
+        const vaultResolution = await resolveOwnedVaultIds(req.app.locals.supabase, req.userId, txList);
+        if (!vaultResolution.ok) {
+            return res.status(vaultResolution.status).json({ success: false, error: vaultResolution.error });
         }
 
-        const rowsToInsert = txList.map(tx => ({ ...pickTransactionFields(tx), user_id: req.userId }));
+        const rowsToInsert = txList.map((tx, idx) => ({
+            ...pickTransactionFields(tx),
+            vault_id: vaultResolution.resolvedIds[idx],
+            user_id: req.userId
+        }));
 
         const { data, error } = await req.app.locals.supabase
             .from('transactions')
@@ -294,12 +324,15 @@ app.delete('/api/transactions/:id', authMiddleware, async (req, res) => {
 app.put('/api/transactions/:id', authMiddleware, validateTransactionInput, async (req, res) => {
     const { id } = req.params;
     try {
-        const ownsVault = await verifyOwnedVaultIds(req.app.locals.supabase, req.userId, [req.body.vault_id]);
-        if (!ownsVault) {
-            return res.status(403).json({ success: false, error: 'Invalid or unauthorized vault_id' });
+        const vaultResolution = await resolveOwnedVaultIds(req.app.locals.supabase, req.userId, [req.body]);
+        if (!vaultResolution.ok) {
+            return res.status(vaultResolution.status).json({ success: false, error: vaultResolution.error });
         }
 
-        const updatePayload = pickTransactionFields(req.body);
+        const updatePayload = {
+            ...pickTransactionFields(req.body),
+            vault_id: vaultResolution.resolvedIds[0]
+        };
 
         const { data, error } = await req.app.locals.supabase
             .from('transactions')
@@ -497,13 +530,45 @@ app.use('/api/symbol-data', symbolDataRoute);
 // GET all vaults for current user
 app.get('/api/vaults', authMiddleware, async (req, res) => {
     try {
-        const { data, error } = await req.app.locals.supabase
+        const supabase = req.app.locals.supabase;
+        const { data, error } = await supabase
             .from('vaults')
             .select('*')
             .eq('user_id', req.userId)
             .order('created_at', { ascending: true });
         if (error) throw error;
-        res.json(data || []);
+
+        if (!data || data.length === 0) {
+            const { data: created, error: createErr } = await supabase
+                .from('vaults')
+                .insert([{
+                    user_id: req.userId,
+                    name: 'Main Portfolio',
+                    boid: '',
+                    broker: '',
+                    description: '',
+                    color: '#6366f1',
+                    is_default: true
+                }])
+                .select()
+                .single();
+
+            if (createErr) {
+                if (createErr.code === '23505') {
+                    const { data: refetched, error: refetchErr } = await supabase
+                        .from('vaults')
+                        .select('*')
+                        .eq('user_id', req.userId)
+                        .order('created_at', { ascending: true });
+                    if (refetchErr) throw refetchErr;
+                    return res.json(refetched || []);
+                }
+                throw createErr;
+            }
+            return res.json(created ? [created] : []);
+        }
+
+        res.json(data);
     } catch (err) {
         console.error('Vaults fetch error:', err.message);
         res.status(500).json({ error: 'Failed to fetch vaults' });
